@@ -11,6 +11,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from server import Auth  # noqa: E402
 
 
 def free_port():
@@ -131,12 +133,21 @@ class OpenViewerTest(Base):
             if dry.exists():
                 break
             time.sleep(0.1)
-        self.assertEqual(json.loads(dry.read_text().splitlines()[0]), ["<browser>", f"http://127.0.0.1:{port}/"])
+        cmd, url = json.loads(dry.read_text().splitlines()[0])
+        self.assertEqual(cmd, "<browser>")
+        self.assertTrue(url.startswith(f"http://127.0.0.1:{port}/?ticket="), url)
+        key_file = self.home / ".claude-code-program" / "local_key"
+        self.assertEqual(oct(key_file.stat().st_mode & 0o777), "0o600")
+        for name in ("open.log", "server.log"):  # 鍵も通行証もログに残さない
+            text = (self.home / ".claude-code-program" / "logs" / name).read_text()
+            self.assertNotIn("ticket=", text)
+            self.assertNotIn(key_file.read_text().strip(), text)
+        cookie = Auth(None, None, key_file.read_text().strip()).make_cookie()
 
         # 画面が1つ開いている(リアルタイム更新につながっている)状態では開かない
         stream = socket.create_connection(("127.0.0.1", port))
-        stream.sendall(b"GET /api/events HTTP/1.1\r\nHost: x\r\n\r\n")
-        stream.recv(100)  # ヘッダーが返ってくれば接続済み
+        stream.sendall(f"GET /api/events HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: ccp_session={cookie}\r\n\r\n".encode())
+        self.assertIn(b"200", stream.recv(100).split(b"\r\n")[0])  # ヘッダーが返ってくれば接続済み
         time.sleep(0.5)
         dry.unlink()
         self.run_py(ROOT / "autostart.py")

@@ -97,10 +97,23 @@ def spawn(args: list, log_name: str, extra_env: dict | None = None) -> None:
     log.close()
 
 
+def local_auth():
+    """画面サーバーと同じ鍵を使う認証。鍵がまだ無ければ None。"""
+    from local_key import read_key
+    from server import Auth
+
+    key = read_key(APP_DIR / "local_key")
+    return Auth(None, None, key) if key else None
+
+
 def viewer_count(port: int) -> int | None:
     """開いている画面の数。分からなければ None。"""
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/viewers", timeout=3) as res:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/viewers")
+        auth = local_auth()
+        if auth:
+            req.add_header("Cookie", f"ccp_session={auth.make_cookie()}")
+        with urllib.request.urlopen(req, timeout=3) as res:
             return int(json.loads(res.read().decode("utf-8")).get("viewers", 0))
     except Exception:
         return None
@@ -166,23 +179,25 @@ def open_viewer(cfg: dict, fresh: bool) -> None:
         print(f"{time.time() - last:.0f}秒前に開いたばかりなので、開きません")
         return
     LAST_OPEN.write_text(str(time.time()), encoding="utf-8")
+    auth = local_auth()
+    open_url = f"{url}?ticket={auth.make_ticket()}" if auth else url
     dry = os.environ.get("CCP_OPEN_DRYRUN")  # テスト用: 実際には開かず、試すコマンドを記録する
-    for cmd in launch_commands(cfg, url):
+    for cmd in launch_commands(cfg, open_url):
         if dry:
             with open(dry, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(cmd, ensure_ascii=False) + "\n")
             return
         if cmd[0] == "<browser>":
             webbrowser.open(cmd[1])
-            print(f"ブラウザで開きました: {cmd[1]}")
+            print(f"ブラウザで開きました: {url}")
             return
         try:
             if subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20).returncode == 0:
-                print(f"開きました: {cmd}")
+                print(f"開きました: {cmd[0]}")
                 return
         except (OSError, subprocess.TimeoutExpired):
             pass
-        print(f"開けませんでした(次の方法を試します): {cmd}")
+        print(f"開けませんでした(次の方法を試します): {cmd[0]}")
 
 
 def main() -> None:

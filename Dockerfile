@@ -1,7 +1,7 @@
 # 常時稼働サーバー(hub モード)用。環境変数 VIEWER_PASSWORD と PUSH_TOKEN を必ず設定する。
 FROM python:3.12-slim
 WORKDIR /app
-COPY history_parser.py server.py ./
+COPY history_parser.py local_key.py push_schema.py server.py ./
 COPY static ./static
 ENV DATA_FILE=/data/hub_data.json \
     PYTHONUNBUFFERED=1

@@ -11,6 +11,7 @@
 
 - 変化したセッションは Server-Sent Events(/api/events)でブラウザへ送り、再読み込みなしで更新する。
 - パスワード(--password または環境変数 VIEWER_PASSWORD)を設定するとログインが必要になる。
+  local モードでパスワードを設定しない場合は、本人だけが読める鍵(~/.claude-code-program/local_key)でログインする。
   hub モードではパスワードと送信用トークンの設定を必須にしている。
 """
 
@@ -35,11 +36,22 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 from history_parser import HistoryStore
+from local_key import load_or_create_key
+from push_schema import clean_logs, clean_session
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_PUSH_BYTES = 64 * 1024 * 1024
+MAX_LOGIN_BYTES = 4096
 COOKIE_NAME = "ccp_session"
 COOKIE_MAX_AGE = 30 * 86400
+LOCAL_COOKIE_MAX_AGE = 365 * 86400
+TICKET_SEC = 600  # 画面を開くための使い捨て URL の有効期間
+LOOPBACK = ("127.0.0.1", "localhost", "::1")
+# 画面に出すデータに HTML が紛れ込んでも、スクリプトとして実行させない
+CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+    "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+)
 
 
 class Broadcaster:
@@ -214,12 +226,13 @@ class HubSource:
             return
         try:
             data = json.loads(self.data_file.read_text(encoding="utf-8"))
-            self.sessions = {s["id"]: s for s in data.get("sessions", [])}
-            self.logs = data.get("logs", {})
+            cleaned = [c for c in map(clean_session, data.get("sessions", [])) if c]
+            self.sessions = {s["id"]: s for s in cleaned}
+            self.logs = clean_logs(data.get("logs"))
             self.last_push = data.get("lastPush")
             self.client_name = data.get("clientName", "")
             print(f"保存データを読み込みました: {len(self.sessions)} セッション")
-        except (OSError, ValueError, KeyError) as exc:
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             print(f"保存データを読み込めませんでした: {exc!r}")
 
     def _save(self):
@@ -255,21 +268,22 @@ class HubSource:
         return self.last_push is not None and time.time() - self.last_push < self.stale_sec
 
     def push(self, payload: dict) -> dict:
-        sessions = payload.get("sessions") or []
-        logs = payload.get("logs") or {}
+        received = payload.get("sessions")
+        received = received if isinstance(received, list) else []
+        sessions = [c for c in map(clean_session, received) if c]
+        if len(sessions) < len(received):
+            print(f"[hub] 形式が正しくないセッションを {len(received) - len(sessions)} 件無視しました")
+        logs = clean_logs(payload.get("logs"))
         with self.lock:
             for s in sessions:
-                if isinstance(s, dict) and s.get("id"):
-                    self.sessions[s["id"]] = s
-            for sid, events in logs.items():
-                if isinstance(events, list):
-                    self.logs[sid] = events
+                self.sessions[s["id"]] = s
+            self.logs.update(logs)
             self.last_push = time.time()
             self.client_name = str(payload.get("clientName") or self.client_name)[:100]
             self.dirty = self.dirty or bool(sessions or logs)
-            changed_ids = [s["id"] for s in sessions if isinstance(s, dict) and s.get("id")]
+            changed_ids = [s["id"] for s in sessions]
         if self.notifier:
-            self.notifier.observe([s for s in sessions if isinstance(s, dict)])
+            self.notifier.observe(sessions)
         became_online = not self._was_online
         self._was_online = True
         if became_online:
@@ -309,10 +323,14 @@ class HubSource:
 class Auth:
     """パスワードによるログイン。Cookie は「乱数.署名」で、パスワードを変えると全て無効になる。"""
 
-    def __init__(self, password: str | None, push_token: str | None):
-        self.password = password or ""
+    def __init__(self, password: str | None, push_token: str | None, local_key: str | None = None):
+        # local_key: パスワード未設定のローカル表示で、パスワードの代わりに使う鍵
+        self.local = bool(local_key) and not password
+        self.password = password or local_key or ""
         self.push_token = push_token or ""
         self.key = hashlib.sha256(("ccp-cookie:" + self.password).encode("utf-8")).digest()
+        self.ticket_key = hmac.new(self.key, b"ticket", hashlib.sha256).digest()  # Cookie の署名とは別の鍵にする
+        self.used_tickets: dict[str, float] = {}
         self.failures: dict[str, list[float]] = {}
         self.lock = threading.Lock()
 
@@ -325,6 +343,24 @@ class Auth:
         sig = hmac.new(self.key, nonce.encode(), hashlib.sha256).hexdigest()
         return f"{nonce}.{sig}"
 
+    def make_ticket(self) -> str:
+        """画面を開く URL に付ける、1回だけ使える短時間の通行証。鍵そのものを URL に載せないために使う。"""
+        body = f"{int(time.time()) + TICKET_SEC}.{secrets.token_hex(16)}"
+        return f"{body}.{hmac.new(self.ticket_key, body.encode(), hashlib.sha256).hexdigest()}"
+
+    def use_ticket(self, ticket: str) -> bool:
+        body, _, sig = ticket.rpartition(".")
+        expected = hmac.new(self.ticket_key, body.encode("utf-8", "replace"), hashlib.sha256).hexdigest()
+        if not self.local or not hmac.compare_digest(sig.encode("utf-8", "replace"), expected.encode()):
+            return False
+        now, exp = time.time(), int(body.split(".")[0])  # 署名が合っているので形式は正しい
+        with self.lock:
+            self.used_tickets = {t: e for t, e in self.used_tickets.items() if e > now}
+            if exp <= now or body in self.used_tickets:
+                return False
+            self.used_tickets[body] = exp
+        return True
+
     def valid_cookie(self, value: str | None) -> bool:
         if not self.enabled:
             return True
@@ -332,7 +368,7 @@ class Auth:
             return False
         nonce, sig = value.split(".", 1)
         expected = hmac.new(self.key, nonce.encode(), hashlib.sha256).hexdigest()
-        return hmac.compare_digest(sig, expected)
+        return hmac.compare_digest(sig.encode("utf-8", "replace"), expected.encode())
 
     def check_password(self, ip: str, password: str) -> str:
         """'ok' / 'ng' / 'locked' を返す。同じ IP からの失敗が続いたら一時的に受け付けない。"""
@@ -368,11 +404,30 @@ h1{font-size:17px;margin:0 0 16px}input,button{font:inherit;width:100%;box-sizin
 input{border:1px solid var(--border);background:var(--page);color:var(--ink);margin-bottom:12px}
 button{border:0;background:var(--accent);color:#fff;font-weight:600;cursor:pointer}.err{color:var(--critical);font-size:13px;margin:0 0 10px}
 </style></head><body><form method="post" action="/login"><h1>Claude Code 作業履歴</h1>__ERROR__
-<input type="password" name="password" placeholder="パスワード" autocomplete="current-password" autofocus required>
+<input type="password" name="password" placeholder="__LABEL__" autocomplete="current-password" autofocus required>
 <button type="submit">ログイン</button></form></body></html>"""
 
 
+LOCAL_LOGIN_HINT = (
+    '<p style="font-size:13px;margin:0 0 12px">このパソコンの本人だけが開けるよう、鍵が必要です。ターミナルで '
+    "<code>server.py --show-url</code> を実行すると、開くための URL と鍵が表示されます。</p>"
+)
+
+
+def login_page(auth: Auth, error: str = "") -> bytes:
+    note = (LOCAL_LOGIN_HINT if auth.local else "") + (f'<p class="err">{error}</p>' if error else "")
+    return LOGIN_PAGE.replace("__ERROR__", note).replace("__LABEL__", "鍵" if auth.local else "パスワード").encode("utf-8")
+
+
 # ---------------------------------------------------------------- HTTP
+
+
+def host_name(header: str | None) -> str:
+    """Host ヘッダーからポートを除いた名前を取り出す。"""
+    h = (header or "").strip().lower()
+    if h.startswith("["):
+        return h[1:].partition("]")[0]
+    return h.partition(":")[0]
 
 
 class QuietServer(ThreadingHTTPServer):
@@ -386,7 +441,9 @@ class QuietServer(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
-def make_handler(source, bus: Broadcaster, auth: Auth, secure_cookie: bool):
+def make_handler(source, bus: Broadcaster, auth: Auth, secure_cookie: bool, allowed_hosts: set[str] | None = None):
+    """allowed_hosts を渡すと、その名前(Host ヘッダー)で来た要求だけを受け付ける。"""
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "ClaudeCodeProgram/1.1"
 
@@ -401,6 +458,7 @@ def make_handler(source, bus: Broadcaster, auth: Auth, secure_cookie: bool):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy", CSP)
             for k, v in (headers or {}).items():
                 self.send_header(k, v)
             self.end_headers()
@@ -429,8 +487,31 @@ def make_handler(source, bus: Broadcaster, auth: Auth, secure_cookie: bool):
         def _authed(self) -> bool:
             return auth.valid_cookie(self._cookie())
 
+        def _login_cookie(self) -> dict:
+            flags = "; Secure" if self._is_https() else ""
+            age = LOCAL_COOKIE_MAX_AGE if auth.local else COOKIE_MAX_AGE
+            return {"Set-Cookie": f"{COOKIE_NAME}={auth.make_cookie()}; Path=/; Max-Age={age}; HttpOnly; SameSite=Lax{flags}"}
+
+        def _host_ok(self) -> bool:
+            """別の名前をこのパソコンへ向けたウェブページ(DNS リバインディング)からの要求を断る。"""
+            if allowed_hosts is None or host_name(self.headers.get("Host")) in allowed_hosts:
+                return True
+            self._send(403, "この名前では開けません。別の名前で使う場合は --allow-host で許可してください。".encode("utf-8"), "text/plain; charset=utf-8")
+            return False
+
+        def _discard(self, length: int):
+            """断る要求の本文を、ためずに読み捨てる(途中で切ると、送信側が応答を受け取れないことがある)。"""
+            left = min(length, MAX_PUSH_BYTES)
+            while left > 0:
+                chunk = self.rfile.read(min(left, 65536))
+                if not chunk:
+                    return
+                left -= len(chunk)
+
         # ---- GET ----
         def do_GET(self):
+            if not self._host_ok():
+                return
             url = urlparse(self.path)
             path = unquote(url.path)
             if path == "/healthz":
@@ -438,7 +519,7 @@ def make_handler(source, bus: Broadcaster, auth: Auth, secure_cookie: bool):
             if path == "/login":
                 if not auth.enabled:
                     return self._redirect("/")
-                return self._send(200, LOGIN_PAGE.replace("__ERROR__", "").encode("utf-8"), "text/html; charset=utf-8")
+                return self._send(200, login_page(auth), "text/html; charset=utf-8")
             # アプリとして追加するためのファイル。ブラウザは Cookie を付けずに取りに来るのでログイン不要にする(中身に履歴は含まない)
             if path == "/manifest.webmanifest":
                 return self._static("manifest.webmanifest", "application/manifest+json; charset=utf-8")
@@ -448,6 +529,10 @@ def make_handler(source, bus: Broadcaster, auth: Auth, secure_cookie: bool):
                 return self._static("icons/favicon-32.png" if path == "/favicon.ico" else path[len("/static/"):])
             if path == "/logout":
                 return self._redirect("/login", {"Set-Cookie": f"{COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"})
+            if path == "/" and auth.local and "ticket" in (query := parse_qs(url.query)):
+                if auth.use_ticket(query["ticket"][0]):
+                    return self._redirect("/", self._login_cookie())
+                return self._redirect("/")  # 期限切れ・使用済み。ログイン済みならそのまま開き、まだならログイン画面へ進む
             if not self._authed():
                 if path.startswith("/api/"):
                     return self._json({"error": "unauthorized"}, 401)
@@ -477,33 +562,45 @@ def make_handler(source, bus: Broadcaster, auth: Auth, secure_cookie: bool):
 
         # ---- POST ----
         def do_POST(self):
+            if not self._host_ok():
+                return
             path = urlparse(self.path).path
-            length = int(self.headers.get("Content-Length") or 0)
-            if length > MAX_PUSH_BYTES:
-                return self._json({"error": "too large"}, 413)
-            body = self.rfile.read(length) if length else b""
+            raw = (self.headers.get("Content-Length") or "0").strip()
+            if not (raw.isascii() and raw.isdigit() and len(raw) < 20):  # 負の値は「切断まで読む」になるので断る
+                return self._json({"error": "bad length"}, 400)
+            length = int(raw)
 
+            # 本文は、受け付けると決めてから読む(認証前に大きなデータをメモリにためない)
             if path == "/login" and auth.enabled:
+                if length > MAX_LOGIN_BYTES:
+                    self._discard(length)
+                    return self._json({"error": "too large"}, 413)
+                body = self.rfile.read(length)
                 password = parse_qs(body.decode("utf-8", "replace")).get("password", [""])[0]
                 result = auth.check_password(self._client_ip(), password)
                 if result == "ok":
-                    flags = "; Secure" if self._is_https() else ""
-                    cookie = f"{COOKIE_NAME}={auth.make_cookie()}; Path=/; Max-Age={COOKIE_MAX_AGE}; HttpOnly; SameSite=Lax{flags}"
-                    return self._redirect("/", {"Set-Cookie": cookie})
-                msg = "試行回数が多すぎます。10分後にやり直してください。" if result == "locked" else "パスワードが違います。"
-                page = LOGIN_PAGE.replace("__ERROR__", f'<p class="err">{msg}</p>')
-                return self._send(429 if result == "locked" else 401, page.encode("utf-8"), "text/html; charset=utf-8")
+                    return self._redirect("/", self._login_cookie())
+                msg = "試行回数が多すぎます。10分後にやり直してください。" if result == "locked" else ("鍵が違います。" if auth.local else "パスワードが違います。")
+                return self._send(429 if result == "locked" else 401, login_page(auth, msg), "text/html; charset=utf-8")
 
             if path == "/api/push" and isinstance(source, HubSource):
                 if not auth.valid_push(self.headers.get("Authorization")):
+                    self._discard(length)
                     return self._json({"error": "invalid token"}, 401)
+                if length > MAX_PUSH_BYTES:
+                    self._discard(length)
+                    return self._json({"error": "too large"}, 413)
+                body = self.rfile.read(length)
                 try:
                     if self.headers.get("Content-Encoding") == "gzip":
                         body = gzip.decompress(body)
                     payload = json.loads(body.decode("utf-8"))
                 except (OSError, ValueError, EOFError):
                     return self._json({"error": "bad payload"}, 400)
+                if not isinstance(payload, dict):
+                    return self._json({"error": "bad payload"}, 400)
                 return self._json(source.push(payload))
+            self._discard(length)
             self._send(404, b"not found", "text/plain; charset=utf-8")
 
         def _static(self, rel, ctype=None):
@@ -555,6 +652,9 @@ def main():
     ap.add_argument("--claude-dir", default=str(Path.home() / ".claude"), help="[local] Claude Code の設定ディレクトリ")
     ap.add_argument("--projects-dir", default=None, help="[local] 履歴 jsonl のディレクトリ(既定: <claude-dir>/projects)")
     ap.add_argument("--interval", type=float, default=1.5, help="[local] 監視間隔(秒)")
+    ap.add_argument("--allow-host", action="append", default=[], metavar="NAME",
+                    help="[local] 127.0.0.1 / localhost 以外に、画面を開くときに使う名前(複数指定可)")
+    ap.add_argument("--show-url", action="store_true", help="[local] 動いている画面を開くための URL と鍵を表示して終わる")
     # 通知
     ap.add_argument("--ntfy-url", default=os.environ.get("NTFY_URL"), help="ntfy で通知する場合のトピック URL(例: https://ntfy.sh/<推測されにくい名前>)")
     ap.add_argument("--ntfy-token", default=os.environ.get("NTFY_TOKEN"), help="ntfy のアクセストークン(必要な場合。環境変数 NTFY_TOKEN でも可)")
@@ -566,6 +666,21 @@ def main():
     ap.add_argument("--stale-sec", type=float, default=120, help="[hub] この秒数送信が無ければ Mac 未接続とみなす")
     args = ap.parse_args()
 
+    local_key = None
+    if args.mode == "local" and not args.password:
+        try:
+            local_key = load_or_create_key()
+        except OSError as exc:
+            ap.error(f"ローカル表示用の鍵を用意できませんでした: {exc}")
+    auth = Auth(args.password, args.push_token, local_key)
+    if args.show_url:
+        if not auth.local:
+            ap.error("--show-url は、パスワードを設定していないローカル表示用です")
+        print(f"開く URL(1回だけ・{TICKET_SEC // 60}分間有効): http://127.0.0.1:{args.port}/?ticket={auth.make_ticket()}")
+        print(f"鍵(ログイン画面に入力する場合): {local_key}")
+        return
+
+    allowed_hosts = None
     bus = Broadcaster()
     try:
         notifier = Notifier(args.ntfy_url, args.ntfy_token, args.public_url, args.ntfy_private)
@@ -582,12 +697,13 @@ def main():
         store = HistoryStore(Path(args.claude_dir).expanduser(), Path(args.projects_dir).expanduser() if args.projects_dir else None)
         source = LocalSource(store, bus, args.interval, notifier)
         host = args.host or "127.0.0.1"
-        if host not in ("127.0.0.1", "localhost", "::1") and not args.password:
-            print("警告: パスワード無しで外部から接続できる状態です。--password の設定を勧めます。")
+        if host in LOOPBACK:
+            allowed_hosts = {*LOOPBACK, *(host_name(h) for h in args.allow_host)}
+        elif not args.password:
+            print("警告: 外部から接続できる状態です。--password の設定を勧めます。")
     source.start()
 
-    auth = Auth(args.password, args.push_token)
-    httpd = QuietServer((host, args.port), make_handler(source, bus, auth, args.secure_cookie))
+    httpd = QuietServer((host, args.port), make_handler(source, bus, auth, args.secure_cookie, allowed_hosts))
     if args.mode == "local":
         print(f"履歴: {source.store.projects_dir}({len(source.store.sessions)} セッション)")
     else:
@@ -595,6 +711,11 @@ def main():
     if notifier.enabled:
         print(f"ntfy 通知: 有効(トピック {notifier.topic})")
     print(f"http://{host}:{args.port} で待ち受けています(Ctrl+C で終了)")
+    if auth.local:
+        if sys.stdout.isatty():
+            print(f"開く URL(1回だけ・{TICKET_SEC // 60}分間有効): http://127.0.0.1:{args.port}/?ticket={auth.make_ticket()}")
+        else:  # ログファイルには通行証を残さない
+            print("画面を開く URL は server.py --show-url で表示できます")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
