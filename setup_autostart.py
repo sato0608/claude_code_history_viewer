@@ -152,6 +152,8 @@ def cmd_install(args) -> None:
     print("次に Claude Code を起動したときから有効になります。今すぐ起動するには: " + f'"{sys.executable}" "{AUTOSTART}"')
     if cfg["viewer"]:
         print(f"画面: http://127.0.0.1:{cfg['port']}")
+        port_opt = "" if cfg["port"] == 8765 else f" --port {cfg['port']}"
+        print(f'初めて開くときの URL は、起動後にこれで表示します: "{sys.executable}" "{HERE / "server.py"}" --show-url{port_opt}')
     opened = {"app": f"アプリ「{cfg.get('app_name', DEFAULT_APP_NAME)}」(見つからなければブラウザ)", "browser": "ブラウザ"}.get(cfg.get("open", "off"))
     print(f"自動で開く: {opened + '(画面がどこにも開いていないときだけ)' if opened else 'しない'}")
     if args.ntfy_url or args.port is not None:

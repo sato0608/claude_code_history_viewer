@@ -121,13 +121,14 @@ function fmtAgo(ts) {
   return `${Math.floor(s / 86400)}日前`;
 }
 function fmtTok(n) {
-  n = n || 0;
+  n = Number(n) || 0;
   if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
   if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
   return String(n);
 }
 function sum(arr, f = (x) => x) { return arr.reduce((a, b) => a + f(b), 0); }
-function statusBadge(s) { return `<span class="status ${s.status}">${STATUS[s.status].label}${s.statusSource === "transcript" && s.status === "running" ? "(推定)" : ""}</span>`; }
+function statusLabel(s) { return (STATUS[s.status] || STATUS.unknown).label; }
+function statusBadge(s) { return `<span class="status ${esc(s.status)}">${statusLabel(s)}${s.statusSource === "transcript" && s.status === "running" ? "(推定)" : ""}</span>`; }
 function cssVar(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
 
 // ---------- 色分け ----------
@@ -378,14 +379,14 @@ function renderDashboard() {
       <div class="card"><h3>プロジェクト別の作業時間</h3>${projectBars(all)}</div>
       <div class="card"><h3>最近のセッション</h3>${recentSessions.map(sessionRow).join("")}</div>
       <div class="card"><h3>最近の課題</h3>
-        ${recentIssues.length ? recentIssues.map((i) => `<div class="rowlink" data-open="${i.s.id}">
-          <span class="tag">${ISSUE_KIND[i.kind] || i.kind}</span><span class="grow">${esc(i.label)}: ${esc(i.text)}</span><span class="muted">${fmtAgo(i.ts)}</span></div>`).join("")
+        ${recentIssues.length ? recentIssues.map((i) => `<div class="rowlink" data-open="${esc(i.s.id)}">
+          <span class="tag">${esc(ISSUE_KIND[i.kind] || i.kind)}</span><span class="grow">${esc(i.label)}: ${esc(i.text)}</span><span class="muted">${fmtAgo(i.ts)}</span></div>`).join("")
         : `<div class="empty">課題はありません</div>`}
       </div>
     </div>`;
 }
 function sessionRow(s) {
-  return `<div class="rowlink" data-open="${s.id}">
+  return `<div class="rowlink" data-open="${esc(s.id)}">
     <i class="swatch" style="--c:${colorOf(s, "workType")}"></i>
     <span class="grow">${esc(s.title)}</span>${statusBadge(s)}<span class="muted num">${fmtAgo(s.end)}</span></div>`;
 }
@@ -426,7 +427,7 @@ function dailyChart(list) {
     const total = sum(WORK_TYPES, (wt) => d.v[wt]);
     const tip = `${d.day.getMonth() + 1}/${d.day.getDate()}(${WEEKDAYS[d.day.getDay()]}) 合計 ${fmtDur(total * 3600)}<br>` +
       WORK_TYPES.filter((wt) => d.v[wt] > 0).map((wt) => `<i class="swatch" style="--c:${state.colorSlots.workType.get(wt)}"></i> ${wt} ${fmtDur(d.v[wt] * 3600)}`).join("<br>");
-    svg += `<rect x="${L + i * bw}" y="0" width="${bw}" height="${H - B}" fill="transparent" data-tip="${esc(tip)}"/>`;
+    svg += `<rect x="${L + i * bw}" y="0" width="${bw}" height="${H - B}" fill="transparent" data-tiphtml="${esc(tip)}"/>`;
     if (i % 2 === (days - 1) % 2) svg += `<text x="${x + w / 2}" y="${H - 5}" text-anchor="middle">${d.day.getMonth() + 1}/${d.day.getDate()}</text>`;
   });
   svg += `<line x1="${L}" x2="${W}" y1="${H - B}" y2="${H - B}" stroke="var(--axis)"/></svg>`;
@@ -530,7 +531,7 @@ function monthHtml(list) {
     const { d, t0, rows } = day;
     const ids = rows.flatMap((r) => r.ids);
     const total = sum(rows, (r) => r.sec);
-    const attr = (ids2, title) => `data-group="${ids2.join(",")}" data-grouptitle="${esc(title)}" data-groupday="${t0}"`;
+    const attr = (ids2, title) => `data-group="${esc(ids2.join(","))}" data-grouptitle="${esc(title)}" data-groupday="${t0}"`;
     html += `<div class="month-cell ${day.inMonth ? "" : "other"} ${d.toDateString() === todayKey ? "today" : ""} ${ids.length ? "has" : ""}" data-day="${t0}" ${ids.length ? attr(ids, `${fmtYMD(d)} のセッション`) : ""}>
       <div class="mc-top"><span class="mc-date">${d.getDate()}</span>${ids.length ? `<span class="mc-total">${ids.length}件 ${fmtDur(total)}</span>` : ""}</div>
       ${rows.slice(0, 4).map((r) => `<div class="mc-row" ${attr(r.ids, `${fmtYMD(d)} ・ ${r.name}`)} style="--c:${colorMap.get(r.project) || "var(--other)"}"><i class="swatch"></i><span class="clamp">${esc(r.name)}</span><span class="n">${r.ids.length}件・${fmtDur(r.sec)}</span></div>`).join("")}
@@ -584,15 +585,15 @@ function sessionTable(list) {
     <th class="r">発言</th><th class="r">ツール</th><th>タスク</th><th class="r">課題</th><th class="r">出力tok</th><th>最終活動</th></tr></thead><tbody>
     ${rows.map((s) => {
       const done = s.tasks.filter((t) => t.status === "completed").length;
-      return `<tr data-open="${s.id}" class="${state.selected === s.id ? "selected" : ""}">
+      return `<tr data-open="${esc(s.id)}" class="${state.selected === s.id ? "selected" : ""}">
         <td>${statusBadge(s)}</td>
         <td><div class="title-cell"><i class="swatch" style="--c:${colorOf(s)}"></i><div><div class="clamp">${esc(s.title)}</div><div class="muted">${esc(s.branch)}</div></div></div></td>
         <td><span class="tag">${esc(s.workType)}</span></td>
         <td>${esc(s.projectName)}</td>
         <td class="num">${fmtDateTime(s.start)}</td>
         <td class="r">${fmtDur(s.activeSec)}</td>
-        <td class="r">${s.promptCount}</td>
-        <td class="r">${sum(Object.values(s.tools))}</td>
+        <td class="r">${esc(s.promptCount)}</td>
+        <td class="r">${esc(sum(Object.values(s.tools)))}</td>
         <td>${s.tasks.length ? `<span class="progress"><i style="width:${(done / s.tasks.length) * 100}%"></i></span> <span class="num muted">${done}/${s.tasks.length}</span>` : `<span class="muted">-</span>`}</td>
         <td class="r">${s.issues.length || ""}</td>
         <td class="r">${fmtTok(s.tokens.output)}</td>
@@ -677,12 +678,12 @@ function calendarHtml(list) {
       const left = (it.lane / it.lanes) * 100, width = 100 / it.lanes;
       const s = it.s;
       const cls = ["band", s.status === "running" ? "running" : "", state.selected === s.id ? "selected" : "", state.recentlyUpdated.has(s.id) ? "flash" : ""].join(" ");
-      const tip = `<b>${esc(s.title)}</b><br>${STATUS[s.status].label} ・ ${esc(s.workType)} ・ ${esc(s.projectName)}<br>${fmtTime(it.a)}〜${fmtTime(it.b)}(${fmtDur(it.b - it.a)})`;
+      const tip = `<b>${esc(s.title)}</b><br>${statusLabel(s)} ・ ${esc(s.workType)} ・ ${esc(s.projectName)}<br>${fmtTime(it.a)}〜${fmtTime(it.b)}(${fmtDur(it.b - it.a)})`;
       const dur = `<b class="d">${fmtDur(Math.max(60, it.b - it.a))}</b>`;
       const body = height >= 34
         ? `<span class="t">${esc(s.title)}</span><span class="t sub">${fmtTime(it.a)}〜${fmtTime(it.b)} ${dur}</span>`
         : `<span class="t">${dur} ${esc(s.title)}</span>`;
-      col += `<div class="${cls}" data-open="${s.id}" data-tip="${esc(tip)}" style="--c:${colorOf(s)};top:${top}px;height:${height}px;left:calc(${left}% + 1px);width:calc(${width}% - 2px)">${body}</div>`;
+      col += `<div class="${cls}" data-open="${esc(s.id)}" data-tiphtml="${esc(tip)}" style="--c:${colorOf(s)};top:${top}px;height:${height}px;left:calc(${left}% + 1px);width:calc(${width}% - 2px)">${body}</div>`;
     }
     if (isToday) {
       const n = new Date();
@@ -736,7 +737,7 @@ function mergedBandHtml(it, d0, hp) {
   const tip = `<b>${esc(proj)} の極短の作業 ${n} 件</b>(${fmtTime(it.a)}〜${fmtTime(it.b)})<br>${lines}${more}<br><span class="muted">クリックで全件を一覧表示</span>`;
   const sel = [...ids].includes(state.selected) ? "selected" : "";
   const all = it.group.map((g) => g.s.id).join(",");
-  return `<div class="band merged ${sel}" data-group="${all}" data-tip="${esc(tip)}" style="top:${top}px;height:${height}px;left:calc(${left}% + 1px);width:calc(${width}% - 2px)"><span class="t"><b class="d">${n}件</b> ${esc(proj)}</span></div>`;
+  return `<div class="band merged ${sel}" data-group="${esc(all)}" data-tiphtml="${esc(tip)}" style="top:${top}px;height:${height}px;left:calc(${left}% + 1px);width:calc(${width}% - 2px)"><span class="t"><b class="d">${n}件</b> ${esc(proj)}</span></div>`;
 }
 function layoutLanes(items) {
   // 重なりのまとまり(クラスタ)ごとに、空いている最小の列へ割り当てる
@@ -774,7 +775,7 @@ function renderTasks() {
     <span class="muted">Claude が TaskCreate/TaskUpdate・TodoWrite で管理したタスク(各セッションの最新の状態)</span></div>`;
   if (!total) return toolbar + `<div class="empty">タスクの記録はありません。</div>`;
   const col = (key, label) => `<div class="column"><h3><span>${label}</span><span class="num muted">${cols[key].length}</span></h3>
-    ${cols[key].map(({ t, s }) => `<div class="tcard" data-open="${s.id}" style="--c:${colorOf(s)}">
+    ${cols[key].map(({ t, s }) => `<div class="tcard" data-open="${esc(s.id)}" style="--c:${colorOf(s)}">
       <div>${esc(t.content)}</div><div class="meta">${statusBadge(s)} ・ ${esc(s.title)}</div></div>`).join("")}</div>`;
   return toolbar + `<div class="board">${col("pending", "未着手")}${col("in_progress", "進行中")}${col("completed", "完了")}</div>`;
 }
@@ -791,8 +792,8 @@ function renderIssues() {
     <span class="muted">履歴から機械的に抽出(ツール結果の is_error、ユーザーによる中断、APIエラー)</span></div>`;
   if (!rows.length) return toolbar + `<div class="empty">課題はありません。</div>`;
   return toolbar + `<table class="list"><thead><tr><th>日時</th><th>種類</th><th>ツール等</th><th>内容</th><th>セッション</th></tr></thead><tbody>
-    ${rows.slice(0, 500).map((i) => `<tr data-open="${i.s.id}">
-      <td class="num">${fmtDateTime(i.ts)}</td><td><span class="tag">${ISSUE_KIND[i.kind] || i.kind}</span></td>
+    ${rows.slice(0, 500).map((i) => `<tr data-open="${esc(i.s.id)}">
+      <td class="num">${fmtDateTime(i.ts)}</td><td><span class="tag">${esc(ISSUE_KIND[i.kind] || i.kind)}</span></td>
       <td>${esc(i.label)}${i.detail ? `<div class="muted clamp">${esc(i.detail)}</div>` : ""}</td>
       <td><div class="clamp">${esc(i.text)}</div></td>
       <td><div class="title-cell"><i class="swatch" style="--c:${colorOf(i.s)}"></i><span class="clamp">${esc(i.s.title)}</span></div></td></tr>`).join("")}
@@ -813,12 +814,12 @@ function renderChanges() {
   return `<div class="cards">
     <div class="card"><h3>コミット <span class="muted">${commits.length}件(Bash で git commit が成功したもの)</span></h3>
       ${commits.length ? `<table class="list"><thead><tr><th>日時</th><th>ハッシュ</th><th>メッセージ</th><th>セッション</th></tr></thead><tbody>
-      ${commits.map((c) => `<tr data-open="${c.s.id}"><td class="num">${fmtDateTime(c.ts)}</td><td class="num">${c.hash ? esc(c.hash) : '<span class="muted">不明</span>'}<div class="muted">${esc(c.branch)}</div></td>
+      ${commits.map((c) => `<tr data-open="${esc(c.s.id)}"><td class="num">${fmtDateTime(c.ts)}</td><td class="num">${c.hash ? esc(c.hash) : '<span class="muted">不明</span>'}<div class="muted">${esc(c.branch)}</div></td>
         <td style="min-width:120px">${esc(c.message || "-")}</td><td><span class="clamp">${esc(c.s.title)}</span></td></tr>`).join("")}</tbody></table>`
       : `<div class="empty">コミットの記録はありません。</div>`}</div>
     <div class="card"><h3>変更したファイル <span class="muted">${files.size}件(Edit/Write等)</span></h3>
       ${fileRows.length ? `<table class="list"><thead><tr><th>ファイル</th><th class="r">編集</th><th class="r">セッション</th><th>最終</th></tr></thead><tbody>
-      ${fileRows.map((f) => `<tr data-open="${[...f.sessions][0]}"><td style="overflow-wrap:anywhere">${esc(f.path)}</td><td class="r">${f.edits}</td><td class="r">${f.sessions.size}</td><td class="muted">${fmtAgo(f.last)}</td></tr>`).join("")}
+      ${fileRows.map((f) => `<tr data-open="${esc([...f.sessions][0])}"><td style="overflow-wrap:anywhere">${esc(f.path)}</td><td class="r">${esc(f.edits)}</td><td class="r">${f.sessions.size}</td><td class="muted">${fmtAgo(f.last)}</td></tr>`).join("")}
       </tbody></table>` : `<div class="empty">ファイル変更の記録はありません。</div>`}</div></div>`;
 }
 
@@ -1079,7 +1080,7 @@ function renderGroupList(box) {
     ${state.groupDay ? `<button class="btn" data-gotoweek="${state.groupDay}">この週を時間帯表示で見る</button>` : ""}
     <h2>${state.groupTitle ? esc(state.groupTitle) : (new Set(rows.map((r) => r.project)).size === 1 ? esc(rows[0].projectName) + " の" : "") + "短時間の作業"} ${rows.length} 件</h2>
     <table class="list"><thead><tr><th>開始</th><th>${state.groupDay ? "この日の作業" : "作業時間"}</th><th>セッション</th></tr></thead><tbody>
-    ${rows.map((s) => `<tr data-open="${s.id}"><td class="num">${fmtDateTime(s.start)}</td><td class="num">${fmtDur(Math.max(60, state.groupDay ? overlapSec(s.segments, state.groupDay, state.groupDay + 86400) : s.activeSec))}</td>
+    ${rows.map((s) => `<tr data-open="${esc(s.id)}"><td class="num">${fmtDateTime(s.start)}</td><td class="num">${fmtDur(Math.max(60, state.groupDay ? overlapSec(s.segments, state.groupDay, state.groupDay + 86400) : s.activeSec))}</td>
       <td><div class="title-cell"><i class="swatch" style="--c:${colorOf(s)}"></i><span class="clamp">${esc(s.title)}</span></div><div class="muted clamp">${esc(s.projectName)}</div></td></tr>`).join("")}
     </tbody></table>`;
 }
@@ -1135,7 +1136,7 @@ function renderDetail() {
       <span class="muted">${fmtAgo(s.end)}に最終活動</span></div>
 
     <div class="box"><h4>セッションの状態</h4><dl class="meta">
-      <dt>状態</dt><dd>${STATUS[s.status].label}</dd>
+      <dt>状態</dt><dd>${statusLabel(s)}</dd>
       <dt>判定の根拠</dt><dd>${{ process: "起動中のClaude Codeプロセスの状態", transcript: "履歴の末尾から推定(プロセス情報なし)", hub: "Macからの同期が途絶えているため不明(最後に届いた時点では作業中/入力待ち)" }[s.statusSource] || "-"}</dd>
       <dt>最後の出来事</dt><dd>${esc(LAST_KIND[s.lastKind] || "-")}</dd>
       <dt>タスク</dt><dd>${s.tasks.length ? `${done}/${s.tasks.length} 完了` : "なし"}</dd>
@@ -1150,7 +1151,7 @@ function renderDetail() {
       <dt>作業時間</dt><dd>${fmtDur(s.activeSec)}(${s.segments.length}区間)</dd>
       <dt>モデル</dt><dd>${esc(Object.keys(s.models).join(", ") || "-")}</dd>
       <dt>トークン</dt><dd class="num">出力 ${fmtTok(s.tokens.output)} / 入力 ${fmtTok(s.tokens.input)} / キャッシュ読込 ${fmtTok(s.tokens.cacheRead)} / キャッシュ作成 ${fmtTok(s.tokens.cacheCreate)}</dd>
-      <dt>応答数</dt><dd>${s.assistantMessages}${s.subagentRecords ? `(サブエージェントの記録 ${s.subagentRecords} 件を含む)` : ""}</dd>
+      <dt>応答数</dt><dd>${esc(s.assistantMessages)}${s.subagentRecords ? `(サブエージェントの記録 ${esc(s.subagentRecords)} 件を含む)` : ""}</dd>
       <dt>起動元</dt><dd>${esc(s.entrypoint || "-")} ・ v${esc(s.version || "-")}</dd>
       <dt>ID</dt><dd class="muted">${esc(s.id)}</dd>
     </dl></div>
@@ -1162,15 +1163,15 @@ function renderDetail() {
       ${s.commits.map((c) => `<li><span class="num">${c.hash ? esc(c.hash) : "(ハッシュ不明)"}</span> ${esc(c.message)} <span class="muted">${fmtTime(c.ts)}</span></li>`).join("")}</ul></div>` : ""}
 
     ${s.files.length ? `<div class="box"><h4>変更したファイル ${s.files.length}件</h4><ul class="plain">
-      ${s.files.slice(0, 40).map((f) => `<li>${esc(f.path)} <span class="muted">×${f.edits}</span></li>`).join("")}</ul></div>` : ""}
+      ${s.files.slice(0, 40).map((f) => `<li>${esc(f.path)} <span class="muted">×${esc(f.edits)}</span></li>`).join("")}</ul></div>` : ""}
 
-    <div class="box"><h4>ユーザーの発言 ${s.promptCount}件</h4><ul class="plain">
+    <div class="box"><h4>ユーザーの発言 ${esc(s.promptCount)}件</h4><ul class="plain">
       ${s.prompts.slice(-30).reverse().map((p) => `<li><span class="muted num">${fmtDateTime(p.ts)}</span><br>${esc(p.text)}</li>`).join("") || `<li class="muted">なし</li>`}</ul></div>
 
     ${tools.length ? `<div class="box"><h4>ツール使用回数</h4>${hbars(tools.slice(0, 12))}</div>` : ""}
 
     ${s.issues.length ? `<div class="box"><h4>課題 ${s.issues.length}件</h4><ul class="plain">
-      ${s.issues.slice(-20).reverse().map((i) => `<li><span class="tag">${ISSUE_KIND[i.kind] || i.kind}</span> ${esc(i.label)} <span class="muted">${fmtTime(i.ts)}</span><br>${esc(i.text)}</li>`).join("")}</ul></div>` : ""}
+      ${s.issues.slice(-20).reverse().map((i) => `<li><span class="tag">${esc(ISSUE_KIND[i.kind] || i.kind)}</span> ${esc(i.label)} <span class="muted">${fmtTime(i.ts)}</span><br>${esc(i.text)}</li>`).join("")}</ul></div>` : ""}
 
     <div class="box"><h4>会話ログ <button class="btn" data-log style="float:right">${state.logOpen ? "閉じる" : "表示"}</button></h4>
       <div id="log" class="log" style="max-height:480px;overflow:auto">${state.logOpen ? (state.logHtml || "読み込み中…") : ""}</div></div>`;
@@ -1183,7 +1184,7 @@ async function loadLog(id) {
   const data = await res.json();
   if (state.selected !== id) return;
   const label = { prompt: "ユーザー", text: "Claude", tool_use: "ツール実行", tool_result: "ツール結果", error: "ツールエラー" };
-  state.logHtml = data.events.map((e) => `<div class="ev ${e.kind} ${e.side ? "side" : ""}"><span class="h">${fmtTime(e.ts)} ${label[e.kind] || e.kind}${e.tool ? " " + esc(e.tool) : ""}${e.side ? "(サブエージェント)" : ""}</span>${esc(e.text)}</div>`).join("") || "記録がありません";
+  state.logHtml = data.events.map((e) => `<div class="ev ${esc(e.kind)} ${e.side ? "side" : ""}"><span class="h">${fmtTime(e.ts)} ${esc(label[e.kind] || e.kind)}${e.tool ? " " + esc(e.tool) : ""}${e.side ? "(サブエージェント)" : ""}</span>${esc(e.text)}</div>`).join("") || "記録がありません";
   const log = $("#log");
   if (log) {
     const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
@@ -1338,9 +1339,11 @@ $("#main").addEventListener("wheel", (e) => {
 // ツールチップ
 const tip = $("#tooltip");
 document.addEventListener("mousemove", (e) => {
-  const t = e.target.closest("[data-tip]");
+  const t = e.target.closest("[data-tip], [data-tiphtml]");
   if (!t) { tip.classList.add("hidden"); return; }
-  tip.innerHTML = t.dataset.tip;
+  // data-tip は文字のまま表示する。装飾が要るものだけ data-tiphtml を使い、中に入れる値は esc() を通しておく
+  if (t.dataset.tiphtml !== undefined) tip.innerHTML = t.dataset.tiphtml;
+  else tip.textContent = t.dataset.tip;
   tip.classList.remove("hidden");
   const r = tip.getBoundingClientRect();
   let x = e.clientX + 14, y = e.clientY + 14;
